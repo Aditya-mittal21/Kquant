@@ -6,24 +6,64 @@ import { Sparkles, TrendingDown, TrendingUp, Loader2 } from 'lucide-react';
 const MarketPulse = () => {
   const [data, setData] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
   const [currentPrice, setCurrentPrice] = useState(0);
   const [priceChange, setPriceChange] = useState(0);
   const [percentChange, setPercentChange] = useState(0);
   const [referencePrice, setReferencePrice] = useState(0);
 
+  // Parse Stooq CSV into chart-compatible format
+  const parseStooqCSV = (csv) => {
+    const lines = csv.trim().split('\n');
+    const headers = lines[0].split(',');
+    const dateIdx = headers.findIndex(h => h.trim() === 'Date');
+    const closeIdx = headers.findIndex(h => h.trim() === 'Close');
+    if (dateIdx === -1 || closeIdx === -1) throw new Error('Bad CSV');
+    const oneYearAgo = new Date();
+    oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
+    const rows = [];
+    for (let i = 1; i < lines.length; i++) {
+      const parts = lines[i].split(',');
+      const dateStr = parts[dateIdx]?.trim();
+      const closeStr = parts[closeIdx]?.trim();
+      if (!dateStr || !closeStr || closeStr === 'null' || closeStr === 'N/D') continue;
+      const date = new Date(dateStr);
+      if (isNaN(date.getTime()) || date < oneYearAgo) continue;
+      rows.push({ timestamp: Math.floor(date.getTime() / 1000), close: parseFloat(closeStr) });
+    }
+    rows.sort((a, b) => a.timestamp - b.timestamp);
+    return {
+      chart: { result: [{ timestamp: rows.map(r => r.timestamp), indicators: { quote: [{ close: rows.map(r => r.close) }] } }], error: null }
+    };
+  };
+
   useEffect(() => {
     const fetchRealData = async () => {
       try {
-        // In dev: use Vite proxy. In production: use Netlify serverless function (no CORS issues)
-        const url = import.meta.env.DEV
-          ? '/api/finance/v8/finance/chart/^BSESN?range=1y&interval=1d'
-          : '/api/market-data';
+        let result = null;
 
-        const response = await fetch(url);
-        if (!response.ok) throw new Error(`HTTP error ${response.status}`);
-        const result = await response.json();
-
-        if (!result?.chart?.result) throw new Error('Invalid data from API');
+        if (import.meta.env.DEV) {
+          // Dev: try Yahoo Finance via Vite proxy, fall back to Stooq via Vite proxy
+          try {
+            const res = await fetch('/api/finance/v8/finance/chart/^BSESN?range=1y&interval=1d');
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const json = await res.json();
+            if (!json?.chart?.result) throw new Error('Bad Yahoo response');
+            result = json;
+          } catch {
+            // Stooq fallback for dev
+            const stooqRes = await fetch('/api/stooq/q/d/l/?s=%5Ebsesn&i=d');
+            if (!stooqRes.ok) throw new Error('Stooq also failed');
+            const csv = await stooqRes.text();
+            result = parseStooqCSV(csv);
+          }
+        } else {
+          // Production: use Netlify serverless function (handles Stooq + Yahoo server-side)
+          const res = await fetch('/api/market-data');
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          result = await res.json();
+          if (!result?.chart?.result) throw new Error('Invalid API response');
+        }
 
         const chartData = result.chart.result[0];
         const timestamps = chartData.timestamp;
@@ -31,7 +71,7 @@ const MarketPulse = () => {
 
         const formattedData = [];
         for (let i = 0; i < timestamps.length; i++) {
-          if (prices[i] !== null) {
+          if (prices[i] !== null && prices[i] !== undefined) {
             const date = new Date(timestamps[i] * 1000);
             formattedData.push({
               date: date.toLocaleDateString('en-IN', { month: 'short', day: 'numeric' }),
@@ -41,20 +81,18 @@ const MarketPulse = () => {
         }
 
         setData(formattedData);
-        
         if (formattedData.length > 0) {
           const latestPrice = formattedData[formattedData.length - 1].price;
           const oldestPrice = formattedData[0].price;
-          
           setCurrentPrice(latestPrice);
           setReferencePrice(oldestPrice);
           setPriceChange(latestPrice - oldestPrice);
           setPercentChange(((latestPrice - oldestPrice) / oldestPrice) * 100);
         }
-
         setLoading(false);
-      } catch (error) {
-        console.error("Failed to fetch market data:", error);
+      } catch (err) {
+        console.error('Failed to fetch market data:', err);
+        setError(true);
         setLoading(false);
       }
     };
@@ -98,6 +136,18 @@ const MarketPulse = () => {
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '400px' }}>
             <Loader2 size={48} className="lucide-spin" style={{ animation: 'spin 2s linear infinite', marginBottom: '1rem' }} />
             <p style={{ fontFamily: 'var(--font-heading)', fontWeight: 'bold' }}>FETCHING LIVE TICKER DATA...</p>
+          </div>
+        ) : error ? (
+          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '400px', gap: '1rem' }}>
+            <span style={{ fontSize: '3rem' }}>📡</span>
+            <p style={{ fontFamily: 'var(--font-heading)', fontWeight: 'bold', fontSize: '1.2rem' }}>MARKET DATA UNAVAILABLE</p>
+            <p style={{ color: '#6b7280', fontFamily: 'Inter, sans-serif', maxWidth: '320px' }}>Live data could not be fetched right now. Please try refreshing the page.</p>
+            <button
+              onClick={() => { setError(false); setLoading(true); window.location.reload(); }}
+              style={{ fontFamily: 'var(--font-heading)', fontWeight: 'bold', padding: '0.5rem 1.5rem', background: '#ffd800', border: '3px solid #000', boxShadow: '3px 3px 0 #000', cursor: 'pointer', fontSize: '0.9rem' }}
+            >
+              RETRY
+            </button>
           </div>
         ) : (
           <>
